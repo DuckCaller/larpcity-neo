@@ -189,6 +189,7 @@ larp_library(larp_gpu
 target_link_libraries(larp_gpu PUBLIC larp_core larp_formats)
 # pipeline.rs and pipeline/*.rs, shader_cache.rs: pipelines, their lists and blobs on disk, the workers.
 target_sources(larp_gpu PRIVATE src/gpu/shader_cache.cpp
+  src/gpu/pipeline_guard.cpp
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_state_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_created_win.cpp>
@@ -841,6 +842,7 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/gpu/cardmem_test.cpp)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/pipeline_ahead_test.cpp>)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/pipeline_async_test.cpp>)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/pipeline_guard_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/neo_blobs_test.cpp)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/samplers_places_test.cpp>)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/manifest_neo_test.cpp>)
