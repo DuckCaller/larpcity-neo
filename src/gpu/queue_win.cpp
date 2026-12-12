@@ -832,6 +832,49 @@ Hresult create_x(This self, const DescX* desc_at, const Iid* iid, This* out) {
 }
 
 namespace {
+// A ready submission takes the submissions held behind it that are ready too
+// into one host submission (D3D12 runs the lists of one ExecuteCommandLists
+// call in order, as it runs the calls in order): the next one, if only waits
+// already met lie between (with `all`, any wait), and so on. A signal or a
+// PIX entry ends it, so each keeps its place behind what came before it.
+// Each wait for a memory value passed over puts the submission behind the
+// write that met it, as for the part behind it alone.
+void take_ready_runs(Held& run, std::vector<Held>& held, bool all, uptr q) {
+  const QueueHooks& h = hooks();
+  for (;;) {
+    usize waits = 0;
+    bool next_run = false;
+    for (; waits < held.size(); ++waits) {
+      const Held& next = held[waits];
+      if (next.what == Held::What::Wait) {
+        if (!all && fence::value(next.fence.as_this()) < next.value) break;
+      } else if (next.what == Held::What::Value) {
+        if (!all && !value_met(next.wait)) break;
+      } else {
+        next_run = next.what == Held::What::Run;
+        break;
+      }
+    }
+    if (!next_run) return;
+    for (usize i = 0; i < waits; ++i) {
+      const Held& wait = held[i];
+      if (wait.what != Held::What::Value) continue;
+      if (const auto met = value_met(wait.wait)) {
+        for (usize k = 0; k < 2; ++k) run.behind[k] = std::max(run.behind[k], (*met)[k]);
+      } else {
+        LARP_LOG_RATE(Warn, 16, 0xFFFF, "gpu",
+                      "queues: a wait for a memory value was not met at a present; the queue runs on",
+                      log_arg("queue", reinterpret_cast<const void*>(q)), log_arg("wait", wait.wait.text()));
+      }
+    }
+    held.erase(held.begin(), held.begin() + static_cast<std::ptrdiff_t>(waits));
+    Held next = std::move(held.front());
+    held.erase(held.begin());
+    run.taken = h.list_merge(std::move(run.taken), std::move(next.taken));
+    for (usize k = 0; k < 2; ++k) run.behind[k] = std::max(run.behind[k], next.behind[k]);
+  }
+}
+
 // One pass over the waiting queues, with `releasing` held by the caller.
 void drain_held(bool all) {
   State& s = state();
@@ -888,6 +931,7 @@ void drain_held(bool all) {
           }
           case Held::What::Run: {
             const QueueHooks& h = hooks();
+            if (perf_flags::merge_held_submissions() && h.list_merge != nullptr) take_ready_runs(item, held, all, q);
             if (host_late() && host_there()) {
               // Not waited for: the host keeps the lists until they are settled.
               if (h.host_execute_late != nullptr) h.host_execute_late(std::move(item.taken), that.kind, item.behind);

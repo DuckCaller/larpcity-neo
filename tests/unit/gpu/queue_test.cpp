@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -13,6 +14,7 @@
 #include "check.h"
 #include "larp/gpu/device.h"
 #include "larp/gpu/fence.h"
+#include "larp/gpu/perf_flags.h"
 #include "larp/gpu/queue.h"
 
 using namespace larp;
@@ -57,11 +59,16 @@ std::vector<std::string> take_log() {
   return std::exchange(g_log, {});
 }
 bool logged(const std::vector<std::string>& log, std::initializer_list<const char*> want) {
-  if (log.size() != want.size()) return false;
+  bool same = log.size() == want.size();
   usize i = 0;
-  for (const char* w : want)
-    if (log[i++] != w) return false;
-  return true;
+  for (const char* w : want) same = same && log[i++] == w;
+  if (!same) {
+    // What was asked instead, for the failure's line.
+    std::string got;
+    for (const auto& l : log) got += " [" + l + "]";
+    std::fprintf(stderr, "  logged:%s\n", got.c_str());
+  }
+  return same;
 }
 
 // Stand-in lists: an object header each (never called), named by a letter.
@@ -133,6 +140,24 @@ qu::QueueHooks fake_hooks() {
   h.list_tables_done = [](std::span<const ob::This> lists) { said("tables done " + names(lists)); };
   h.list_recycle = [](qu::Taken t) { said("recycle " + consumed(t)); };
   h.dlssfg_submitted = [](std::span<const ob::This> lists) { said("submitted " + names(lists)); };
+  return h;
+}
+
+// The stand-ins with a list merge: the second's names after the first's, its
+// places moved past the first's lists (the order of the last merge kept).
+std::vector<usize> g_merged_order;
+qu::QueueHooks merging_hooks() {
+  qu::QueueHooks h = fake_hooks();
+  h.list_merge = [](qu::Taken first, qu::Taken second) {
+    std::vector<usize> order = first.order();
+    const std::string a = consumed(first), b = consumed(second);
+    for (const usize i : second.order()) order.push_back(i + a.size());
+    g_merged_order = order;
+    return qu::Taken(new std::string(a + b), std::move(order), [](void* p) {
+      g_dropped.fetch_add(1);
+      delete static_cast<std::string*>(p);
+    });
+  };
   return h;
 }
 
@@ -698,5 +723,109 @@ TEST(gpu_queue_held_waits_and_signals_keep_their_fences) {
     CHECK(let_go(q) == 0 && refs(gate) == 1);
     CHECK(let_go(gate) == 0);
   }
+  fe::set_fence_hooks({});
+}
+
+TEST(gpu_queue_ready_held_submissions_go_as_one) {
+  namespace pf = larp::gpu::perf_flags;
+  gpu::device::detail::reset_newer();
+  qu::install();
+  g_host = true;
+  g_late = false;
+  g_late_signal = false;
+  g_late_met.reset();
+  g_dropped = 0;
+  FakeList a('A'), b('B'), c('C'), d('D'), e('E'), k('F');
+  std::atomic<u32> word{0};
+  c.waits.push_back({reinterpret_cast<u64>(&word), 3, 1, 0xFFFF'FFFFu});  // until the word is 1
+  const ob::This ab[2] = {&a.header, &b.header}, ef[2] = {&e.header, &k.header};
+  const ob::This abcd[4] = {&a.header, &b.header, &c.header, &d.header};
+  qu::set_queue_hooks(merging_hooks());
+  const ob::This q = make_queue(2), f = make_fence(0), g = make_fence(0);
+  REQUIRE(q != nullptr && f != nullptr && g != nullptr);
+  const auto execute = at<Execute>(q, 10);
+  const auto signal = at<Signal>(q, 14), wait = at<Signal>(q, 15);
+  const auto fence_signal = at<ob::Hresult (*)(ob::This, u64)>(f, 10);
+  pf::detail::force(pf::Flag::MergeHeldSubmissions, true);
+  take_log();
+
+  // Two submissions held behind the same wait, a wait between them met with
+  // the first: one host submission, the second's lists after the first's.
+  // A signal ends it: what comes after the signal goes on its own, behind it.
+  CHECK(wait(q, f, 5) == ob::kOk);
+  execute(q, 2, ab);
+  CHECK(wait(q, f, 5) == ob::kOk);
+  execute(q, 2, ef);
+  CHECK(signal(q, g, 1) == ob::kOk);
+  execute(q, 2, ab);
+  CHECK(logged(take_log(), {"submitted AB", "submitted EF", "submitted AB"}));
+  CHECK(fence_signal(f, 5) == ob::kOk && fe::value(g) == 1 && report_of_held().empty());
+  CHECK(logged(take_log(), {"execute taken ABEF", "recycle ABEF", "execute taken AB", "recycle AB"}));
+  CHECK((g_merged_order == std::vector<usize>{0, 1, 2, 3}));
+
+  // A wait not met between them: the first goes alone, the second when its
+  // wait is met.
+  CHECK(wait(q, f, 6) == ob::kOk);
+  execute(q, 2, ab);
+  CHECK(wait(q, f, 7) == ob::kOk);
+  execute(q, 2, ef);
+  take_log();
+  CHECK(fence_signal(f, 6) == ob::kOk && report_of_held().size() == 1);
+  CHECK(logged(take_log(), {"execute taken AB", "recycle AB"}));
+  CHECK(fence_signal(f, 7) == ob::kOk && report_of_held().empty());
+  CHECK(logged(take_log(), {"execute taken EF", "recycle EF"}));
+
+  // A wait for a memory value not met: the part before it goes alone.
+  CHECK(wait(q, f, 8) == ob::kOk);
+  execute(q, 4, abcd);
+  CHECK(logged(take_log(), {"submitted ABCD"}));
+  CHECK(fence_signal(f, 8) == ob::kOk);
+  CHECK(logged(take_log(), {"execute taken AB", "recycle AB"}) && report_of_held().size() == 1);
+  word = 1;
+  for (int i = 0; i < 500 && !report_of_held().empty(); ++i) Sleep(10);
+  CHECK(logged(take_log(), {"execute taken CD", "recycle CD"}) && report_of_held().empty());
+
+  // At a present every wait is passed: all of it goes as one.
+  word = 0;
+  CHECK(wait(q, f, 100) == ob::kOk);
+  execute(q, 2, ab);
+  CHECK(wait(q, f, 200) == ob::kOk);
+  execute(q, 4, abcd);
+  take_log();
+  CHECK(at<Present>(q, 30)(q, 0, nullptr, nullptr) == ob::kOk && report_of_held().empty());
+  CHECK(logged(take_log(), {"execute taken ABABCD", "recycle ABABCD"}));
+  CHECK((g_merged_order == std::vector<usize>{0, 1, 2, 3, 4, 5}));
+
+  // Not waited for: the merged submission goes behind the write that met
+  // the memory-value wait it passed over.
+  g_late = true;
+  g_late_met = std::array<u64, 2>{3, 4};
+  CHECK(wait(q, f, 300) == ob::kOk);
+  execute(q, 4, abcd);
+  take_log();
+  CHECK(fence_signal(f, 300) == ob::kOk && report_of_held().empty());
+  CHECK(logged(take_log(), {"late ABCD kind 2 after 3,4"}));
+
+  // Switched off: each part on its own, as before.
+  pf::detail::force(pf::Flag::MergeHeldSubmissions, false);
+  CHECK(wait(q, f, 400) == ob::kOk);
+  execute(q, 4, abcd);
+  take_log();
+  CHECK(fence_signal(f, 400) == ob::kOk && report_of_held().empty());
+  CHECK(logged(take_log(), {"late AB kind 2 after 0,0", "late CD kind 2 after 3,4"}));
+  g_late = false;
+  g_late_met.reset();
+  CHECK(wait(q, f, 500) == ob::kOk);
+  execute(q, 2, ab);
+  CHECK(wait(q, f, 500) == ob::kOk);
+  execute(q, 2, ef);
+  take_log();
+  CHECK(fence_signal(f, 500) == ob::kOk && report_of_held().empty());
+  CHECK(logged(take_log(), {"execute taken AB", "recycle AB", "execute taken EF", "recycle EF"}));
+
+  pf::detail::force(pf::Flag::MergeHeldSubmissions, std::nullopt);
+  CHECK(g_dropped == 0);
+  CHECK(let_go(q) == 0 && let_go(f) == 0 && let_go(g) == 0);
+  qu::set_queue_hooks({});
   fe::set_fence_hooks({});
 }

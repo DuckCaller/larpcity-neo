@@ -205,6 +205,8 @@ struct QueueHooks {
   std::vector<Part> (*list_detach_parts)(std::span<const This> lists) = nullptr;  // list::detach_parts
   void (*list_tables_done)(std::span<const This> lists) = nullptr;     // list::tables_done
   void (*list_recycle)(Taken taken) = nullptr;                         // list::recycle(lists, &order)
+  // One submission of two: the second's lists after the first's, in their orders (none: not merged).
+  Taken (*list_merge)(Taken first, Taken second) = nullptr;            // list::merge
   // --- resource.rs ---
   HostTexture (*resource_host_side)(This resource) = nullptr;  // resource::host_side's texture
   HostTexture (*resource_host_copy)(This resource) = nullptr;  // resource::host_copy

@@ -249,6 +249,10 @@ void tables_done(std::span<const This> lists);
 // they held is let go, and the host lists are given back (their allocators
 // with them) and kept for the lists' next needs.
 void recycle(queue::Taken taken);
+// Two submissions' taken lists as one: the second's host lists after the
+// first's, each run in its own order (the second's places moved past the
+// first's lists). A ready held submission takes the next ready one this way.
+[[nodiscard]] queue::Taken merge(queue::Taken first, queue::Taken second);
 // The host lists of a submission's taken lists (Detached::host of each), by
 // their place: what the host's execution runs in the order the Taken names.
 [[nodiscard]] std::vector<const HostList*> hosts_of(const queue::Taken& taken);

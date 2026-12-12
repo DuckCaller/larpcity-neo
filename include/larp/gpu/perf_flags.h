@@ -37,6 +37,9 @@ namespace larp::gpu::perf_flags {
 [[nodiscard]] bool opt_early_copy_signal();
 [[nodiscard]] bool opt_feed_cursor();
 [[nodiscard]] bool opted_in(std::optional<std::string_view> value) noexcept;
+// LARP_MERGE_HELD_SUBMISSIONS: a held submission that is ready takes the ones behind it that are ready too,
+// across waits already met, into one host submission.
+[[nodiscard]] bool merge_held_submissions();
 
 // For tests: a switch's answer whatever the environment says (0 off, 1 on;
 // none: what the environment said). Not for the title's threads.
@@ -50,6 +53,7 @@ enum class Flag : u8 {
   OptCopyFeeder,
   OptEarlyCopySignal,
   OptFeedCursor,
+  MergeHeldSubmissions,
   Count,
 };
 namespace detail {

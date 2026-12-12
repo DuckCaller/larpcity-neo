@@ -2295,6 +2295,18 @@ void recycle(queue::Taken taken) {
   recycle_lists(std::move(*lists), ran);
 }
 
+queue::Taken merge(queue::Taken first, queue::Taken second) {
+  std::vector<usize> order = first.order();
+  const std::unique_ptr<std::vector<Detached>> a(static_cast<std::vector<Detached>*>(first.release()));
+  const std::unique_ptr<std::vector<Detached>> b(static_cast<std::vector<Detached>*>(second.release()));
+  std::vector<Detached> lists = a != nullptr ? std::move(*a) : std::vector<Detached>{};
+  const usize base = lists.size();
+  for (const usize place : second.order()) order.push_back(place + base);
+  if (b != nullptr)
+    for (Detached& d : *b) lists.push_back(std::move(d));
+  return taken_of(std::move(lists), std::move(order));
+}
+
 std::vector<const HostList*> hosts_of(const queue::Taken& taken) {
   std::vector<const HostList*> hosts;
   const auto* const lists = static_cast<const std::vector<Detached>*>(taken.lists());
@@ -2310,6 +2322,7 @@ void install() noexcept {
   h.list_detach_parts = &detach_parts;
   h.list_tables_done = &tables_done;
   h.list_recycle = &recycle;
+  h.list_merge = &merge;
   queue::set_queue_hooks(h);
 }
 

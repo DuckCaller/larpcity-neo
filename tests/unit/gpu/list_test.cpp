@@ -864,9 +864,16 @@ TEST(gpu_list_recording_cuts_and_submissions) {
   const int dropped = g.hosts_dropped;
   li::recycle(std::move(again));
   CHECK(g.hosts_dropped == dropped + 1 && li::detail::idle().first == 0);
+  // Two submissions taken as one: the second's host lists after the first's, its places moved past them.
+  FakeHost* const m2 = host_of(second);
+  qu::Taken third = li::detach(std::span(both, 1));
+  qu::Taken one = li::merge(std::move(taken), std::move(third));
+  CHECK(li::hosts_of(one).size() == 3 && li::hosts_of(one)[0] == as_host(m0) && li::hosts_of(one)[1] == as_host(h1));
+  CHECK(li::hosts_of(one)[2] == as_host(m2) && one.order() == std::vector<usize>({0, 1, 0, 2}));
+  CHECK(li::hosts_of(li::merge(qu::Taken(), qu::Taken())).empty() && g.hosts_dropped == dropped + 1);
   // Taken lists nobody runs are let go with what they hold.
-  { const qu::Taken gone = std::move(taken); }
-  CHECK(g.hosts_dropped == dropped + 3);
+  { const qu::Taken gone = std::move(one); }
+  CHECK(g.hosts_dropped == dropped + 4);
 
   // Bottom-of-pipe writes into memory a wait has named end their host list, where submissions are sent ahead.
   g.late = true;
@@ -920,6 +927,7 @@ TEST(gpu_list_recording_cuts_and_submissions) {
   li::install();
   qu::QueueHooks queue_hooks = qu::queue_hooks();
   CHECK(queue_hooks.list_cut == &li::cut_list && queue_hooks.list_recycle == &li::recycle);
+  CHECK(queue_hooks.list_merge == &li::merge);
   queue_hooks.host = [] { return true; };
   queue_hooks.host_execute = [](std::span<const ob::This> lists) {
     std::string s = "run";
