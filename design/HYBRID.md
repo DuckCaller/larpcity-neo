@@ -321,6 +321,7 @@ as the regular AMD build does.
 | The tick hook | Reflex's markers | the Anti-Lag 2 update first, then Reflex's markers | `apps/larp/hooks.cpp` (`ingame_ticking`), `apps/larp/layer.h` |
 | A mip branch that is not transcribed | stops at once | waits 5 s first, so a lost device is logged by the thread that saw it | `apps/larp/mips.cpp` (`unreached`) |
 | Start options of the settings file | | `heap_first_lane`, `coherent_views`, `no_live_quads`, `cores`, `fsr_fg_version`: each sets the variable the layer reads unless the environment has it; `default` sets nothing. Not written into a new file; the settings reader passes over them | `apps/larp/flavor_amd.h` (`larp run` calls `amd::start_options`), `hle::settings::flavor_key` |
+| The driver's compiler crashing on a pipeline worker (the AMD line's `pipeline/make.rs`, larp #208 and its fixes) | not caught; the workers' default count as the release's | on an AMD card the workers' default is capped at 8 unless `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) asks; where `amdxc64.dll` is loaded when the workers start, a vectored handler catches an access below 0x10000 at an instruction of `amdxc64.dll` on a worker inside a compile, parks the worker for good, and a watcher thread notes the pipeline in `warm-bad.txt` beside the blobs (a strike the first time, an entry when a later run crashes on it under the same fingerprint: the translator's sources, the build's name, the vendor and the driver's version), says the pipeline is not made and starts another worker, at most 4 in a run (the 5th crash, or none created in 120 s after one with pipelines in the making, ends the run as a host failure); listed pipelines are passed over until the fingerprint changes. `LARP_COMPILER_GUARD=0`: nothing is caught; `LARP_WARM_BAD=0`: the list is not read. The title's own threads (`make_here`) and the threads that make pipelines ahead are not guarded | `gpu/pipeline_guard.h` (the decisions, tested in both flavors), `pipeline_make_win.cpp` (`guard_start`, `compiler_crashed`, `watch`, `lost`, `spawn_worker`, `Compile`, `worker_count`, `Pending::make`), the hooks `host_driver_version`, `host_fail`, `build_name` (`switch_hooks_win.cpp`); `LARP_TEST_GUARD_DRILL=1` runs the handler's drill in `larp_unit` |
 
 The two refdiff tests over the settings table (`refdiff_game_dump`, `refdiff_settings_file`) compare with
 `tests/unit/game_dump_golden.amd.txt` and `hle_settings_golden.amd.txt` in the AMD flavor
@@ -328,8 +329,9 @@ The two refdiff tests over the settings table (`refdiff_game_dump`, `refdiff_set
 
 Not in the AMD flavor: the settings menu's `antilag2` row and its status line (Neo has no menu), and the
 C++ ports of `larp-gpu` and `larp-shader` files that the AMD line changes (`pipeline/make.rs`,
-`pipeline/created.rs`, `frame.rs`, `shader_cache.rs`, `emit/*`): those ports follow the release and are
-not on the title's path, the AMD line's Rust is.
+`pipeline/created.rs`, `frame.rs`, `shader_cache.rs`, `emit/*`) but the compiler guard's row in the table
+above (of `pipeline/make.rs` only the guard and the worker cap are the AMD line's; its other changes are not
+ported): those ports follow the release and are not on the title's path, the AMD line's Rust is.
 
 ## Neo's changes on top of the released Rust
 
