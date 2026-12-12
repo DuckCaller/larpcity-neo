@@ -274,6 +274,15 @@ void fill_switch_hooks() {
     host::Host* h = host::host();
     return h != nullptr && h->is_nvidia_blackwell();
   };
+  // The AMD line's make.rs driver_version (2583), host::fail (2540), CARGO_PKG_VERSION (2575): the compiler guard.
+  pi.host_driver_version = []() -> i64 {
+    host::Host* h = host::host();
+    i64 version = 0;
+    if (h == nullptr || h->adapter == nullptr || host::adapter_calls().umd_version == nullptr) return 0;
+    return host::adapter_calls().umd_version(h->adapter, &version) >= 0 ? version : 0;
+  };
+  pi.host_fail = [](std::string what) { host::fail(std::move(what)); };
+  pi.build_name = &build_name;
   pipeline::set_pipeline_hooks(pi);
 
   // list.rs: uav_buffer(Pool::Bind) (1333, 1608), read_back_buffer(Pool::ReadBack) (1703).

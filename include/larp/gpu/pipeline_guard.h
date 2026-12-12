@@ -128,4 +128,18 @@ struct Step {
 // Whether the run ends after the `caught`th worker lost in it, instead of replacing it.
 [[nodiscard]] constexpr bool ends_run_after(u64 caught) noexcept { return caught > kMaxReplacements; }
 
+// A drill of the handler and the watcher's signal, on Windows only (pipeline_make_win.cpp), for the test that
+// LARP_TEST_GUARD_DRILL runs: the handler is put in place, a thread on the last slot meets an access of the first
+// page inside a compile, and what the handler noted is returned; the handler is taken out again. The thread stays
+// asleep for the rest of the process. Not for a run of the title. A real read (`raised` false) is judged against
+// this program's own range in place of amdxc64.dll's; a raised one (RaiseException with an access violation's code
+// and address: Wine under an x86-64 translator delivers no real one) against the whole address space.
+struct Drill {
+  bool signalled = false;  // the handler signalled the watcher's event within 10 s
+  bool crashed = false;    // and marked the slot crashed
+  u64 address = 0;         // the address it noted
+  bool rip_inside = false; // and the instruction it noted is in the range
+};
+[[nodiscard]] Drill drill(bool raised);
+
 }  // namespace larp::gpu::pipeline::make::guard

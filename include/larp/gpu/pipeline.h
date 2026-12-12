@@ -365,6 +365,12 @@ struct PipelineHooks {
   // Host::nvidia_driver_version, Host::is_nvidia_blackwell (the warm manifest's identity).
   std::optional<u32> (*host_nvidia_driver_version)() = nullptr;
   bool (*host_is_nvidia_blackwell)() = nullptr;
+  // The AMD line's make.rs (the compiler guard, gpu/pipeline_guard.h): driver_version, the host adapter's
+  // user-mode driver version (CheckInterfaceSupport, 0 when not told); host::fail; and the build's name, which
+  // stands for the crate's version in the guard's fingerprint.
+  i64 (*host_driver_version)() = nullptr;
+  void (*host_fail)(std::string what) = nullptr;
+  std::string_view (*build_name)() = nullptr;
   // --- descriptor.rs ---
   void (*descriptor_probe_view_limit)() = nullptr;  // descriptor::host::probe_view_limit
   // --- shader_replace.rs ---

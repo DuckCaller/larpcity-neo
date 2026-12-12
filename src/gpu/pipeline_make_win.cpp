@@ -19,14 +19,17 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <format>
 #include <fstream>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "larp/gpu/pipeline_neighbors.h"
 #include "larp/gpu/pipeline_seed.h"
+#include "larp/core/flavor.h"
 #include "larp/core/hash.h"
 #include "larp/core/log.h"
 #include "larp/core/prof.h"
@@ -34,9 +37,11 @@
 #include "larp/gpu/frame.h"
 #include "larp/gpu/neo.h"
 #include "larp/gpu/pipeline_ahead.h"
+#include "larp/gpu/pipeline_guard.h"
 #include "larp/gpu/pipeline_parts.h"
 #include "larp/gpu/pipeline_state.h"
 #include "larp/gpu/shader_cache.h"
+#include "larp/shader/emit/emit.h"
 
 namespace larp::gpu::pipeline::make {
 namespace {
@@ -221,6 +226,10 @@ std::array<std::atomic<u64>, 2> g_created{};
 std::array<std::atomic<u64>, 2> g_worker_ns{};
 // The most pipelines waiting at once since the workers last ran out.
 std::atomic<u64> g_peak{0};
+// The AMD line's compiler guard (gpu/pipeline_guard.h): pipelines not made for being on the warm-bad list
+// (SKIPPED_BAD), and workers the driver's compiler crashed under (GUARD_CAUGHT).
+[[maybe_unused]] std::atomic<u64> g_skipped_bad{0};
+std::atomic<u64> g_guard_caught{0};
 
 std::span<const u8> bytes(std::string_view text) { return {reinterpret_cast<const u8*>(text.data()), text.size()}; }
 
@@ -531,6 +540,12 @@ void say_drained() {
   LARP_LOG(Debug, "gpu", "host pipelines: all made (the translations)",
            log_arg("translating_s", translating[0] / 1'000'000'000),
            log_arg("waiting_for_translations_s", translating[1] / 1'000'000'000));
+  // The AMD line's say_drained also counts the compiler guard's (skipped_compiler_crash_list,
+  // workers_lost_to_compiler_crashes); here a line of their own, so the NVIDIA flavor's lines stay the release's.
+  if constexpr (flavor::kAmd)
+    LARP_LOG(Debug, "gpu", "host pipelines: all made (the driver's compiler)",
+             log_arg("skipped_compiler_crash_list", g_skipped_bad.load(kRelaxed)),
+             log_arg("workers_lost_to_compiler_crashes", g_guard_caught.load(kRelaxed)));
 }
 
 // One left the queue made.
@@ -926,6 +941,273 @@ std::shared_ptr<Pending> next(usize worker) {
   }
 }
 
+// ---- The AMD line's compiler guard: its pipeline/make.rs (larp #208, and 470523ce's fixes). What decides is
+// gpu/pipeline_guard.h's; here are the list's file, the handler, the watcher and the workers' part. The AMD flavor
+// only: in the NVIDIA flavor guard_on is false and nothing of it runs.
+
+// Whether the host GPU is an AMD card (the AMD line's amd_host). Read once.
+bool amd_host() {
+  static const bool amd = pipeline_hooks().host_is_amd != nullptr && pipeline_hooks().host_is_amd();
+  return amd;
+}
+
+// Whether the driver's compiler crashing on a worker is caught (guard_on): the AMD flavor, unless
+// LARP_COMPILER_GUARD=0.
+bool guard_on() {
+  if constexpr (!flavor::kAmd) {
+    return false;
+  } else {
+    static const bool on = !guard::switched_off(view(env("LARP_COMPILER_GUARD")));
+    return on;
+  }
+}
+
+// The host adapter's user-mode driver version, 0 when it is not told (driver_version).
+i64 driver_version() {
+  static const i64 version = pipeline_hooks().host_driver_version != nullptr ? pipeline_hooks().host_driver_version() : 0;
+  return version;
+}
+
+// warm_fingerprint: the translator (shader::sources(), the C++ translator's own), the build, the vendor and the
+// driver's version. The build's name stands for the crate's version (CARGO_PKG_VERSION).
+const std::string& warm_fingerprint() {
+  static const std::string& fp = *new std::string([] {
+    std::vector<std::string_view> texts;
+    for (const shader::Source& source : shader::sources()) texts.push_back(source.text);
+    const std::string_view build = pipeline_hooks().build_name != nullptr ? pipeline_hooks().build_name() : "dev";
+    return guard::fingerprint(texts, build, amd_host(), driver_version());
+  }());
+  return fp;
+}
+
+// The list's file beside the blobs, if there is a blobs folder.
+std::optional<Path> warm_bad_path() {
+  const auto dir = blobs::dir();
+  if (!dir) return std::nullopt;
+  return *dir / guard::kWarmBadFile;
+}
+
+std::string file_text(const Path& path) {
+  const auto bytes = pipeline::detail::read_file(path);
+  return bytes ? std::string(bytes->begin(), bytes->end()) : std::string();
+}
+
+// The keys of the pipelines the driver's compiler crashed on (BAD_KEYS), read on first use; LARP_WARM_BAD=0
+// leaves the file unread.
+std::mutex g_bad_mu;
+template <class F>
+auto bad_keys(F&& f) {
+  static std::unordered_set<std::string>& keys = *new std::unordered_set<std::string>();
+  static bool read = false;
+  std::lock_guard lock(g_bad_mu);
+  if (!read) {
+    read = true;
+    if (!guard::switched_off(view(env("LARP_WARM_BAD"))))
+      if (const auto path = warm_bad_path())
+        if (const std::string listed = file_text(*path); !listed.empty())
+          keys = guard::parse_bad_keys(listed, warm_fingerprint());
+  }
+  return f(keys);
+}
+
+[[maybe_unused]] bool is_bad_key(const std::string& key) {
+  return bad_keys([&](const std::unordered_set<std::string>& keys) { return keys.contains(key); });
+}
+
+// Per worker slot: its compile crashed (set by the handler), and where (CRASHED, FAULT_ADDR, FAULT_RIP).
+std::array<std::atomic<bool>, guard::kMaxSlots> g_crashed{};
+std::array<std::atomic<u64>, guard::kMaxSlots> g_fault_addr{}, g_fault_rip{};
+// The slots of the workers started in place of crashed ones (NEXT_SLOT): past the priority table (kBoostable), so
+// no waiter raises one by it and none meets the slots of the threads that make pipelines ahead.
+std::atomic<usize> g_next_slot{kBoostable};
+// The event the handler signals (a HANDLE), and where amdxc64.dll is mapped, [base, end).
+std::atomic<usize> g_crash_event{0};
+std::atomic<u64> g_amdxc_base{0}, g_amdxc_end{0};
+// What each slot's worker is making (ACTIVE_JOBS). Never locked by the handler.
+std::mutex g_jobs_mu;
+std::array<std::shared_ptr<Pending>, guard::kMaxSlots>& jobs() {
+  static auto& j = *new std::array<std::shared_ptr<Pending>, guard::kMaxSlots>();
+  return j;
+}
+// This worker's slot (none: ~0), and whether this thread is inside the compile of a pipeline.
+thread_local usize t_worker_slot = ~usize{0};
+thread_local bool t_compiling = false;
+
+// A worker's compile of `p`, noted for the guard while it lasts (Compile). If the compiler crashes inside it the
+// thread never comes out: `lost` accounts for it.
+struct Compile {
+  usize slot;
+  Compile(usize slot_in, const std::shared_ptr<Pending>& p) : slot(slot_in) {
+    if constexpr (flavor::kAmd) {
+      if (slot < guard::kMaxSlots && guard_on()) {
+        std::lock_guard lock(g_jobs_mu);
+        jobs()[slot] = p;
+        t_compiling = true;
+      }
+    }
+  }
+  ~Compile() {
+    if constexpr (flavor::kAmd) {
+      if (std::exchange(t_compiling, false) && slot < guard::kMaxSlots) {
+        std::lock_guard lock(g_jobs_mu);
+        jobs()[slot].reset();
+      }
+    }
+  }
+  Compile(const Compile&) = delete;
+  Compile& operator=(const Compile&) = delete;
+};
+
+// The range amdxc64.dll is mapped at, if it is loaded (amdxc_range).
+std::optional<std::pair<u64, u64>> module_range(const wchar_t* name) {
+  const HMODULE module = GetModuleHandleW(name);
+  if (module == nullptr) return std::nullopt;
+  MODULEINFO info{};
+  if (K32GetModuleInformation(GetCurrentProcess(), module, &info, sizeof info) == 0) return std::nullopt;
+  const u64 base = reinterpret_cast<u64>(info.lpBaseOfDll);
+  return std::pair(base, base + info.SizeOfImage);
+}
+
+// The handler (compiler_crashed): a worker inside a compile read or wrote one of the first pages, at an
+// instruction of amdxc64.dll (guard::caught). It does the least there is: notes where, signals, and leaves the
+// worker asleep for good. No allocation, no lock, no file: the crash may have been under any of them.
+LONG CALLBACK compiler_crashed(EXCEPTION_POINTERS* info) {
+  const EXCEPTION_RECORD* record = info->ExceptionRecord;
+  guard::Fault f;
+  f.code = static_cast<u32>(record->ExceptionCode);
+  f.parameters = record->NumberParameters;
+  f.address = record->NumberParameters >= 2 ? static_cast<u64>(record->ExceptionInformation[1]) : ~u64{0};
+  f.compiling = t_compiling;
+  f.slot = t_worker_slot;
+#if defined(_M_X64) || defined(__x86_64__)
+  f.rip = info->ContextRecord->Rip;
+  const u64 base = g_amdxc_base.load(kRelaxed);
+  const u64 end = g_amdxc_end.load(std::memory_order_acquire);
+#else
+  // (As the Rust: the instruction's module is looked at on x86-64 only.)
+  const u64 base = 0, end = 1;
+#endif
+  if (!guard::caught(f, base, end)) return EXCEPTION_CONTINUE_SEARCH;
+  t_compiling = false;
+  g_fault_addr[f.slot].store(f.address, kRelaxed);
+  g_fault_rip[f.slot].store(f.rip, kRelaxed);
+  g_crashed[f.slot].store(true, std::memory_order_release);
+  if (const usize event = g_crash_event.load(std::memory_order_acquire); event != 0)
+    SetEvent(reinterpret_cast<HANDLE>(event));
+  for (;;) Sleep(INFINITE - 1);
+}
+
+// Ends the run as a host failure (host::fail, which says it in the log and reports it); without the hook, said
+// here and aborted.
+[[noreturn]] void host_fail(std::string what) {
+  if (pipeline_hooks().host_fail != nullptr) pipeline_hooks().host_fail(what);
+  LARP_LOG(Error, "gpu", "host failure", log_arg("what", what));
+  std::abort();
+}
+
+bool spawn_worker(usize slot, std::optional<std::pair<usize, usize>> hold_role);
+
+// The worker at `slot` is gone with the pipeline it was making (lost).
+void lost(usize slot) {
+  std::shared_ptr<Pending> p;
+  {
+    std::lock_guard lock(g_jobs_mu);
+    p = std::move(jobs()[slot]);
+  }
+  if (p == nullptr) return;
+  const u64 caught = g_guard_caught.fetch_add(1, kRelaxed) + 1;
+  LARP_LOG(Error, "gpu",
+           "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (larp #208; "
+           "LARP_COMPILER_GUARD=0: not caught)",
+           log_arg("key", p->key()), log_arg("shaders", named(p->shaders)),
+           log_arg("rip", std::format("{:#x}", g_fault_rip[slot].load(kRelaxed))),
+           log_arg("address", std::format("{:#x}", g_fault_addr[slot].load(kRelaxed))));
+  // Left out for the rest of this run either way. In the file the first crash is only a strike (a comment): these
+  // crashes depend on load, and a lasting pipeline left out stays broken in every later run; a second crash of the
+  // same pipeline under the same fingerprint, in a later run, lists it.
+  const bool known = bad_keys([&](std::unordered_set<std::string>& keys) { return !keys.insert(p->key()).second; });
+  if (!known) {
+    if (const auto path = warm_bad_path()) {
+      const std::string line = guard::crash_line(file_text(*path), p->key(), warm_fingerprint(), named(p->shaders));
+      std::ofstream out(*path, std::ios::app | std::ios::binary);
+      if (out) out << line << '\n';
+    }
+  }
+  (void)p->made.set(nullptr);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  notify_done();
+  // The crashed worker never comes back from its compile: its busy and worker counts are dropped before it is
+  // replaced, and its queue slot counted done.
+  g_busy.fetch_sub(1, kRelaxed);
+  g_workers.fetch_sub(1, kRelaxed);
+  finished();
+  // Each crashed worker stays parked with what the driver allocated for its compile: replacements are bounded,
+  // past that the run ends, saying so, rather than growing past the worker cap.
+  if (guard::ends_run_after(caught))
+    host_fail(std::format("pipelines: the driver's compiler crashed {} times in this run; each crash is noted in "
+                          "warm-bad.txt and a pipeline that crashes it in two runs is left out from then on (larp "
+                          "#208; LARP_COMPILER_GUARD=0: not caught)",
+                          caught));
+  if (!spawn_worker(g_next_slot.fetch_add(1, kRelaxed), std::nullopt))
+    LARP_LOG(Warn, "gpu", "no worker to take the place of the one the compiler crashed under");
+}
+
+// The thread that deals with the workers the compiler crashed under (watch). A crashed worker sleeps inside the
+// driver, holding whatever the driver held there: if that is a lock of its own, every later creation waits on it
+// for good and the title stands frozen. So after a crash, pipelines in the making with none created or loaded by
+// the driver for kStuckAfterCrashS end the run as a host failure (guard::stall_step): the pipeline is noted in
+// warm-bad.txt already.
+void watch() {
+  std::optional<guard::Armed> armed;
+  for (;;) {
+    const HANDLE event = reinterpret_cast<HANDLE>(g_crash_event.load(std::memory_order_acquire));
+    WaitForSingleObject(event, armed ? guard::kWatchEveryMs : INFINITE);
+    for (usize slot = 0; slot < guard::kMaxSlots; ++slot) {
+      if (g_crashed[slot].exchange(false, std::memory_order_acq_rel)) {
+        lost(slot);
+        armed = guard::Armed{now_ms(), made_so_far()};
+      }
+    }
+    const guard::Step step = guard::stall_step(armed, now_ms(), made_so_far(), making_now());
+    if (step.stuck)
+      host_fail(std::format("pipelines: none created in {} s since the driver's compiler crashed, with {} in the "
+                            "making: the driver is stuck where the crash left it. The pipeline it crashed on is in "
+                            "warm-bad.txt, and the next run passes over it (larp #208; LARP_COMPILER_GUARD=0: not "
+                            "caught)",
+                            guard::kStuckAfterCrashS, making_now()));
+    armed = step.armed;
+  }
+}
+
+// Installs the handler and starts the watcher (guard_start), once, when the workers start: only where amdxc64.dll
+// is loaded (other vendors, Wine and vkd3d-proton have none), and only for faults inside it.
+void guard_start() {
+  if (!guard_on()) return;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    const auto range = module_range(L"amdxc64.dll");
+    if (!range) {
+      LARP_LOG(Info, "gpu",
+               "the driver's compiler guard is not installed: amdxc64.dll is not loaded (not an AMD D3D12 driver)");
+      return;
+    }
+    g_amdxc_base.store(range->first, kRelaxed);
+    g_amdxc_end.store(range->second, std::memory_order_release);
+    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (event == nullptr) {
+      LARP_LOG(Warn, "gpu", "no event for the driver's compiler crashes: they are not caught");
+      return;
+    }
+    g_crash_event.store(reinterpret_cast<usize>(event), std::memory_order_release);
+    if (!pipeline::detail::spawn("larp-pipeline-watch", watch)) {
+      LARP_LOG(Warn, "gpu", "no thread for the driver's compiler crashes: they are not caught");
+      return;
+    }
+    AddVectoredExceptionHandler(1, compiler_crashed);
+    LARP_LOG(Info, "gpu", "the driver's compiler crashing on a worker is caught (LARP_COMPILER_GUARD=0: not)");
+  });
+}
+
 // Installed physical RAM in GiB (rounded down), or none if unavailable.
 std::optional<u64> total_ram_gib() {
   MEMORYSTATUSEX mem{};
@@ -945,8 +1227,19 @@ std::pair<usize, usize> worker_count() {
   auto value = env("LARP_PRELOAD_THREADS");
   if (!value) value = env("LARP_PRELOAD_CPU");
   const auto asked = detail::asked_workers(view(value), logical);
-  const usize workers = asked ? *asked : detail::default_workers_for(logical, ram_gib);
-  const usize while_held = asked ? *asked : detail::hold_workers_for(logical, ram_gib);
+  usize workers = asked ? *asked : detail::default_workers_for(logical, ram_gib);
+  usize while_held = asked ? *asked : detail::hold_workers_for(logical, ram_gib);
+  // The AMD flavor on an AMD card: the default is capped at 8, the driver's compiler (amdxc64) crashes under
+  // parallel load (the AMD line's worker_count, larp #208). An asked count still wins.
+  if constexpr (flavor::kAmd) {
+    if (!asked && amd_host()) {
+      std::tie(workers, while_held) = guard::capped_workers(workers, while_held, false, true, true);
+      LARP_LOG(Info, "gpu",
+               "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; "
+               "LARP_PRELOAD_THREADS wins)",
+               log_arg("workers", workers), log_arg("while_held", while_held), log_arg("logical", logical));
+    }
+  }
   LARP_LOG(Info, "gpu", "host pipeline workers: started", log_arg("workers", workers),
            log_arg("while_held", while_held), log_arg("logical", logical),
            log_arg("ram_gib", ram_gib ? "Some(" + std::to_string(*ram_gib) + ")" : std::string("None")));
@@ -955,70 +1248,90 @@ std::pair<usize, usize> worker_count() {
 
 void finished();
 
+// A worker's stack (LARP_WORKER_STACK_MB), 0 for the default.
+usize worker_stack() {
+  static const usize stack =
+      detail::worker_stack(view(env("LARP_WORKER_STACK_MB")), thread::under_wine()).value_or(0);
+  return stack;
+}
+
+// Starts one pipeline worker, at `slot` (spawn_worker_slot). `hold_role` (its rank among those started and the
+// steady count) for those worker_count starts, which leave when the hold ends past the steady count; none for one
+// that takes the place of a worker the driver's compiler crashed under (lost), which stays.
+bool spawn_worker(usize slot, std::optional<std::pair<usize, usize>> hold_role) {
+  const bool spawned = pipeline::detail::spawn(
+      "larp-pipelines-" + std::to_string(slot),
+      [slot, hold_role] {
+        if constexpr (flavor::kAmd) t_worker_slot = slot;
+        register_worker(slot);
+        // Its lock and mark; a worker past them (one in place of a crashed
+        // one) has its own, which no waiter raises by.
+        std::mutex spare_lock;
+        std::atomic<u8> spare_mark{detail::kBoostNone};
+        std::mutex& lock = slot < kBoostable ? g_priority_locks[slot] : spare_lock;
+        std::atomic<u8>& mark = slot < kBoostable ? g_boosted[slot] : spare_mark;
+        std::optional<bool> raised;
+        const usize i = slot;
+        for (;;) {
+          if (hold_role && detail::leaves(hold_role->first, hold_role->second, holding_input())) {
+            g_workers.fetch_sub(1, kRelaxed);
+            return;
+          }
+          const auto asked = Clock::now();
+          const std::shared_ptr<Pending> p = next(i);
+          // A draw asked for it before this worker took it: a title
+          // thread may be waiting for it since it was queued, and found no
+          // maker to raise then. Raised from the start, and set back after it.
+          if (detail::boost_on_pop(lock, mark, *p, [] { return set_own_thread_priority(true); }))
+            g_boosts.fetch_add(1, kRelaxed);
+          // Below the title's own threads (loading, recording), but not
+          // while it is held at its menu if asked (raise_in_hold); not
+          // over a raise a waiter made meanwhile.
+          const bool want = detail::raised_now(holding_input(), raise_in_hold());
+          raised = detail::set_own_priority(lock, mark, raised, want,
+                                            [](bool normal) { set_own_thread_priority(normal); });
+          const auto began = Clock::now();
+          g_busy.fetch_add(1, kRelaxed);
+          {
+            // Cleared however `make` ends: no stale maker for a waiter to raise.
+            // If the driver's compiler crashes in here (the AMD flavor), this
+            // thread never comes back: `lost` accounts for what follows for it.
+            const detail::Making making(p->maker, worker_id(i));
+            const Compile compile(slot, p);
+            p->make();
+          }
+          g_busy.fetch_sub(1, kRelaxed);
+          // Raised by a waiter: only the worker sets itself back, at its
+          // next pipeline.
+          raised = detail::after_made(lock, mark, raised);
+          g_worker_ns[0].fetch_add(static_cast<u64>(std::chrono::duration_cast<Duration>(began - asked).count()),
+                                   kRelaxed);
+          g_worker_ns[1].fetch_add(static_cast<u64>(since(began).count()), kRelaxed);
+          finished();
+        }
+      },
+      false, worker_stack());
+  if (!spawned) {
+    LARP_LOG(Warn, "gpu", "host pipeline workers: one not started");
+    return false;
+  }
+  g_workers.fetch_add(1, kRelaxed);
+  return true;
+}
+
 // Starts the workers (worker_count) on first use. A worker is busy for the
 // whole of a compile (the driver's compiler runs on the calling thread), and
 // the whole set is made while the title stands at its menu, where it has
-// little to do itself.
+// little to do itself. In the AMD flavor the driver's compiler guard is put
+// in place first (guard_start).
 bool workers() {
   static const bool running = [] {
+    guard_start();
     const auto [steady, while_held] = worker_count();
-    const usize stack =
-        detail::worker_stack(view(env("LARP_WORKER_STACK_MB")), thread::under_wine()).value_or(0);
-    const usize started = detail::start_workers(while_held, [&](usize i, usize rank) {
-      const bool spawned = pipeline::detail::spawn(
-          "larp-pipelines-" + std::to_string(i),
-          [i, rank, steady = steady] {
-            register_worker(i);
-            // Its lock and mark; a worker past them has its own, which no
-            // waiter raises by.
-            std::mutex spare_lock;
-            std::atomic<u8> spare_mark{detail::kBoostNone};
-            std::mutex& lock = i < kBoostable ? g_priority_locks[i] : spare_lock;
-            std::atomic<u8>& mark = i < kBoostable ? g_boosted[i] : spare_mark;
-            std::optional<bool> raised;
-            for (;;) {
-              if (detail::leaves(rank, steady, holding_input())) {
-                g_workers.fetch_sub(1, kRelaxed);
-                return;
-              }
-              const auto asked = Clock::now();
-              const std::shared_ptr<Pending> p = next(i);
-              // A draw asked for it before this worker took it: a title
-              // thread may be waiting for it since it was queued, and found no
-              // maker to raise then. Raised from the start, and set back after it.
-              if (detail::boost_on_pop(lock, mark, *p, [] { return set_own_thread_priority(true); }))
-                g_boosts.fetch_add(1, kRelaxed);
-              // Below the title's own threads (loading, recording), but not
-              // while it is held at its menu if asked (raise_in_hold); not
-              // over a raise a waiter made meanwhile.
-              const bool want = detail::raised_now(holding_input(), raise_in_hold());
-              raised = detail::set_own_priority(lock, mark, raised, want,
-                                                [](bool normal) { set_own_thread_priority(normal); });
-              const auto began = Clock::now();
-              g_busy.fetch_add(1, kRelaxed);
-              {
-                // Cleared however `make` ends: no stale maker for a waiter to raise.
-                const detail::Making making(p->maker, worker_id(i));
-                p->make();
-              }
-              g_busy.fetch_sub(1, kRelaxed);
-              // Raised by a waiter: only the worker sets itself back, at its
-              // next pipeline.
-              raised = detail::after_made(lock, mark, raised);
-              g_worker_ns[0].fetch_add(static_cast<u64>(std::chrono::duration_cast<Duration>(began - asked).count()),
-                                       kRelaxed);
-              g_worker_ns[1].fetch_add(static_cast<u64>(since(began).count()), kRelaxed);
-              finished();
-            }
-          },
-          false, stack);
-      if (!spawned) {
-        LARP_LOG(Warn, "gpu", "host pipeline workers: one not started");
-      } else {
-        g_workers.fetch_add(1, kRelaxed);
-      }
-      return spawned;
-    });
+    // A failed start uses up its slot, never a steady place (start_workers): each worker leaves the hold by its
+    // rank among those started.
+    const usize started = detail::start_workers(
+        while_held, [steady = steady](usize slot, usize rank) { return spawn_worker(slot, std::pair(rank, steady)); });
     return started != 0;
   }();
   return running;
@@ -1754,6 +2067,18 @@ bool Pending::release_ahead_miss() {
 // one after finds the pipeline not queued.
 void Pending::make() {
   if (made.get() != nullptr) return;
+  // The AMD flavor: the driver's compiler crashed on this pipeline before (warm-bad.txt): never made, without
+  // waking a worker (the AMD line's Pending::make, larp #208).
+  if constexpr (flavor::kAmd) {
+    if (is_bad_key(key_)) {
+      g_skipped_bad.fetch_add(1, kRelaxed);
+      LARP_LOG(Warn, "gpu", "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)",
+               log_arg("pipeline", key_), log_arg("shaders", named(shaders)));
+      (void)made.set(nullptr);
+      notify_done();
+      return;
+    }
+  }
   if (const auto why = left_out(shaders)) {
     LARP_LOG(Info, "gpu", "pipeline: left out", log_arg("pipeline", key_), log_arg("reason", *why));
     (void)made.set(nullptr);
@@ -1975,6 +2300,46 @@ ProgressPanel progress_panel(u64 made, u64 of, bool loading_cache) {
       panel.count.size() > panel.columns ? u16{0} : static_cast<u16>(panel.columns - panel.count.size());
   panel.filled = of == 0 ? u16{0xffff} : static_cast<u16>(made * 0xffff / of);
   return panel;
+}
+
+// gpu/pipeline_guard.h's drill: the handler (compiler_crashed) and its signal, on a thread of its own inside a
+// compile. A real read of the first page with this program's range for amdxc64.dll's; a raised one (RaiseException
+// with an access violation's code and address, as Wine under an x86-64 translator cannot deliver a real one) with
+// the whole address space for it, as the instruction is then the system's.
+guard::Drill guard::drill(bool raised) {
+  guard::Drill result;
+  const auto exe = module_range(nullptr);
+  if (!exe || g_crash_event.load(std::memory_order_acquire) != 0) return result;
+  const std::pair<u64, u64> range = raised ? std::pair(u64{0}, ~u64{0}) : *exe;
+  const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (event == nullptr) return result;
+  g_amdxc_base.store(range.first, kRelaxed);
+  g_amdxc_end.store(range.second, std::memory_order_release);
+  g_crash_event.store(reinterpret_cast<usize>(event), std::memory_order_release);
+  void* const handler = AddVectoredExceptionHandler(1, compiler_crashed);
+  constexpr usize kSlot = guard::kMaxSlots - 1;
+  std::thread([raised] {
+    t_worker_slot = kSlot;
+    t_compiling = true;
+    if (raised) {
+      const ULONG_PTR where[2] = {0, 0x100};
+      RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, where);
+    } else {
+      volatile int* volatile first_page = reinterpret_cast<volatile int*>(usize{0x100});
+      (void)*first_page;
+    }
+  }).detach();
+  result.signalled = WaitForSingleObject(event, 10'000) == WAIT_OBJECT_0;
+  result.crashed = g_crashed[kSlot].exchange(false, std::memory_order_acq_rel);
+  result.address = g_fault_addr[kSlot].load(kRelaxed);
+  const u64 rip = g_fault_rip[kSlot].load(kRelaxed);
+  result.rip_inside = rip >= range.first && rip < range.second;
+  if (handler != nullptr) RemoveVectoredExceptionHandler(handler);
+  g_crash_event.store(0, std::memory_order_release);
+  g_amdxc_end.store(0, std::memory_order_release);
+  g_amdxc_base.store(0, kRelaxed);
+  CloseHandle(event);
+  return result;
 }
 
 namespace detail {
