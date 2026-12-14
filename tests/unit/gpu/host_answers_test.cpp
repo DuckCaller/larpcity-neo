@@ -2,6 +2,7 @@
 // The Rust has no tests for these. Every test puts back the hook tables it changed.
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -139,6 +140,57 @@ TEST(gpu_host_answers_are_asked_once_and_let_go_last) {
   }
   CK(g_released.size() >= 4);
   CK(g_released[g_released.size() - 2] == 0x201 && g_released.back() == 0x202);
+}
+
+// larp #2593's default, through Host::copy_global_barrier: off only on a native AMD card. No adapter, or one whose
+// description cannot be read (an unknown vendor), keeps it on; the answer is asked once per Host.
+TEST(gpu_host_answers_copy_global_barrier_by_adapter) {
+  const Saved saved;
+  stand_in();
+  char* was = nullptr;
+  usize was_len = 0;
+  (void)_dupenv_s(&was, &was_len, "LARP_COPY_ENHANCED_BARRIER");
+  _putenv_s("LARP_COPY_ENHANCED_BARRIER", "");
+  static bool wine = false;
+  static u32 vendor = 0x1002;
+  static bool readable = true;
+  ho::AdapterCalls a = ho::adapter_calls();
+  a.desc = [](void*, ho::AdapterInfo* out) -> i32 {
+    ++g_descs;
+    if (!readable) return -1;
+    out->vendor = vendor;
+    return 0;
+  };
+  ho::set_adapter_calls(a);
+  ho::CreateCalls c = ho::create_calls();
+  c.on_wine = [] { return wine; };
+  ho::set_create_calls(c);
+  const auto ask = [](bool with_adapter) {
+    ho::Host h;
+    h.adapter = with_adapter ? reinterpret_cast<void*>(uptr{0x300}) : nullptr;
+    const bool first = h.copy_global_barrier();
+    CK(h.copy_global_barrier() == first);
+    h.adapter = nullptr;
+    return first;
+  };
+  g_descs = 0;
+  CK(!ask(true));  // native AMD
+  CK(g_descs == 1);
+  wine = true;
+  CK(ask(true));  // AMD under Wine
+  wine = false;
+  vendor = 0x10de;
+  CK(ask(true));  // another vendor
+  readable = false;
+  CK(ask(true));  // the vendor cannot be read
+  CK(ask(false));  // no adapter
+  _putenv_s("LARP_COPY_ENHANCED_BARRIER", "0");
+  CK(!ask(false));  // the switch still wins
+  _putenv_s("LARP_COPY_ENHANCED_BARRIER", was != nullptr ? was : "");
+  std::free(was);
+  wine = false;
+  vendor = 0x1002;
+  readable = true;
 }
 
 TEST(gpu_host_fill_hooks_keeps_the_tables_other_entries) {

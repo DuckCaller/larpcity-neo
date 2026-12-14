@@ -22,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,8 @@ struct SendCalls {
   // perf_flags::opt_copy_batch.
   bool (*opt_copy_batch)() = nullptr;
   bool (*opt_early_copy_signal)() = nullptr;
+  // Host::copy_global_barrier: whether the batch may put the global barrier between runs (larp #2593).
+  bool (*copy_global_barrier)(Host& host) = nullptr;
   // host::retire of an upload buffer, a host copy, a piece's buffer, a submission's pieces' copies; host::retire_release
   // of upload buffers, and of (pieces' copies, upload buffers, host copies).
   void (*retire_kept)(SendKept object) = nullptr;
@@ -115,8 +118,16 @@ void small_send(Host& host, u64 number);
 // Host::copy_list: a list of the copy queue's, open on one of this thread's copy allocators (none: said).
 [[nodiscard]] std::optional<Small> copy_list(Host& host);
 // Host::copy_send / copy_send_refs: `copies` to the copy queue in the order given, a list per run (one list with
-// barriers between runs where perf_flags::opt_copy_batch and the list is a list7), kept until submission `number`
-// has finished.
+// barriers between runs where perf_flags::opt_copy_batch, Host::copy_global_barrier and the list is a list7), kept
+// until submission `number` has finished.
+// larp #2593 (host.rs copy_enhanced_barrier_enabled): whether a copy_send_refs batch may record the global
+// COPY_DEST -> COPY_DEST barrier (D3D12_BARRIER_TYPE_GLOBAL) between its runs on the copy queue. On a native AMD
+// Windows card that barrier on the copy (SDMA) queue hangs the device (0x887A0006), so there it is off by default and
+// each run goes out as its own ExecuteCommandLists; under Wine and on other vendors it stays on. `setting` is
+// LARP_COPY_ENHANCED_BARRIER's value (nullopt: unset): an on word (1, on, true, yes) or an off word (0, off, false,
+// no) wins, whatever its case and blanks; empty keeps the default, and any other value keeps it with a warning (the
+// Rust's switch::asked). A temporary escape hatch, kept until AMD's drivers take the barrier on the copy queue.
+[[nodiscard]] bool copy_global_barrier_allowed(bool amd, bool wine, std::optional<std::string_view> setting);
 void copy_send(Host& host, u64 number, std::span<const CopyUp> copies);
 void copy_send_refs(Host& host, u64 number, std::span<const CopyRef> copies);
 // Host::signal_copies: the copy queue's fence signalled once behind copies sent since its last signal.

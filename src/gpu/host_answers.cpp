@@ -4,16 +4,21 @@
 // has_messages, dred_on), hostmem's (host_device, host_video_memory_groups), cardmem's (host_initialized,
 // host_video_memory), texheap's (host_device) and draw's (host_present, host_depth_bounds).
 #include <array>
+#include <cstdlib>
+#include <format>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
+#include "larp/core/log.h"
 #include "larp/gpu/cardmem.h"
 #include "larp/gpu/draw.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_adapter.h"
 #include "larp/gpu/host_device.h"
 #include "larp/gpu/host_report.h"
+#include "larp/gpu/host_sends.h"
 #include "larp/gpu/hostmem.h"
 #include "larp/gpu/texheap.h"
 
@@ -51,6 +56,21 @@ std::optional<u32> Host::nvidia_driver_version() {
   std::call_once(answers.version_asked,
                  [this] { answers.version = nvidia_driver_version_of(adapter, create_calls().on_wine()); });
   return answers.version;
+}
+
+bool Host::copy_global_barrier() {
+  std::call_once(answers.copy_barrier_asked, [this] {
+    // No adapter found, or none whose vendor could be read: not AMD, so the default stays on.
+    const bool amd = adapter != nullptr && is_amd(adapter);
+    const bool wine = create_calls().on_wine();
+    const char* raw = std::getenv("LARP_COPY_ENHANCED_BARRIER");  // NOLINT(concurrency-mt-unsafe): read once
+    answers.copy_barrier = copy_global_barrier_allowed(
+        amd, wine, raw != nullptr ? std::optional<std::string_view>(raw) : std::nullopt);
+    log_text(Level::Info, "larp_gpu::host",
+             std::format("copy queue: single-list enhanced barrier batching enabled={} adapter={} amd={} wine={}",
+                         answers.copy_barrier, adapter != nullptr, amd, wine));
+  });
+  return answers.copy_barrier;
 }
 
 // ---- the hooks ----

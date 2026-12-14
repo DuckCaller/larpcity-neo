@@ -19,7 +19,8 @@ TEST(gpu_manifest_pacing_diagnostics_keep_the_same_warmup) {
 
 TEST(gpu_manifest_neo_menu_and_launcher_variables_leave_the_identity_alone) {
   for (const char* key : {"LARP_DISPLAY_MODE", "LARP_FRAME_RATE", "LARP_DATA_DIR", "LARP_DS_TRIGGERS", "LARP_PANEL_CORNER",
-                          "LARP_NEO_PIPELINES_AHEAD", "LARP_ASYNC_PIPELINES", "larp_perf_overlay"})
+                          "LARP_NEO_PIPELINES_AHEAD", "LARP_ASYNC_PIPELINES", "larp_perf_overlay",
+                          "LARP_COPY_ENHANCED_BARRIER"})
     CHECK(!mf::detail::affects_blobs(key));
 }
 

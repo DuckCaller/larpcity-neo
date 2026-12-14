@@ -45,6 +45,7 @@ SendCalls real_send_calls() noexcept {
   c.graphics_send = [](Host&, usize, const std::function<bool(const Touch&)>&) {};
   c.opt_copy_batch = [] { return perf_flags::opt_copy_batch(); };
   c.opt_early_copy_signal = &perf_flags::opt_early_copy_signal;
+  c.copy_global_barrier = [](Host& host) { return host.copy_global_barrier(); };
   c.retire_kept = [](SendKept object) { retire(std::move(object)); };
   c.retire_copy = [](SendRef copy) { retire(std::move(copy)); };
   c.retire_ref = [](pieces::HostRef object) { retire(std::move(object)); };

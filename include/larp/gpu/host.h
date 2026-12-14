@@ -184,14 +184,20 @@ struct Host {
   // A native Windows NVIDIA Blackwell card; its driver's version (on_wine as CreateCalls::on_wine answers).
   [[nodiscard]] bool is_nvidia_blackwell();
   [[nodiscard]] std::optional<u32> nvidia_driver_version();
+  // Whether copy_send_refs may batch overlapping runs into one list with the global COPY_DEST barrier between them
+  // (larp #2593, host_sends.h's copy_global_barrier_allowed over is_amd, on_wine and LARP_COPY_ENHANCED_BARRIER).
+  // With no adapter, or one whose vendor cannot be read, the card counts as not AMD: on by default.
+  [[nodiscard]] bool copy_global_barrier();
   struct Answers {
-    std::once_flag mesh_asked, casting_asked, device10_asked, bounds_asked, blackwell_asked, version_asked;
+    std::once_flag mesh_asked, casting_asked, device10_asked, bounds_asked, blackwell_asked, version_asked,
+        copy_barrier_asked;
     bool mesh = false;
     Casting casting;
     ID3D12Device10* device10 = nullptr;
     bool bounds = false;
     bool blackwell = false;
     std::optional<u32> version;
+    bool copy_barrier = true;
     // D3D12_OPTIONS19 belongs to the device. Unsupported runtimes keep
     // the linear-mip fallback for this Host only.
     std::once_flag point_mip_asked;

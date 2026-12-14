@@ -9,6 +9,8 @@
 #include <tuple>
 #include <utility>
 
+#include "larp/core/log.h"
+#include "larp/core/switch.h"
 #include "larp/gpu/allocators.h"
 #include "larp/gpu/cardzones.h"
 #include "larp/gpu/host_copies.h"
@@ -92,6 +94,25 @@ std::optional<Small> readback_up(Host& host, std::span<const shadow::OwnedSend> 
 
 }  // namespace
 
+bool copy_global_barrier_allowed(bool amd, bool wine, std::optional<std::string_view> setting) {
+  const bool fallback = !(amd && !wine);
+  if (!setting) return fallback;
+  // The Rust's switch::asked: blanks and one pair of double quotes (which cmd keeps) ignored, case ignored.
+  std::string_view v = switches::detail::trimmed(*setting);
+  if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = switches::detail::trimmed(v.substr(1, v.size() - 2));
+  if (v.empty()) return fallback;
+  std::string word(v);
+  for (char& ch : word) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+  }
+  if (word == "1" || word == "on" || word == "true" || word == "yes") return true;
+  if (word == "0" || word == "off" || word == "false" || word == "no") return false;
+  log_text(Level::Warn, "larp_core::switch",
+           std::format("LARP_COPY_ENHANCED_BARRIER: \"{}\" is not a switch word, its default is kept; use 1 or 0",
+                       *setting));
+  return fallback;
+}
+
 const SendCalls& send_calls() noexcept { return g_calls; }
 
 void set_send_calls(const SendCalls& calls) noexcept {
@@ -114,6 +135,7 @@ void set_send_calls(const SendCalls& calls) noexcept {
   fill(g_calls.graphics_send, real.graphics_send);
   fill(g_calls.opt_copy_batch, real.opt_copy_batch);
   fill(g_calls.opt_early_copy_signal, real.opt_early_copy_signal);
+  fill(g_calls.copy_global_barrier, real.copy_global_barrier);
   fill(g_calls.retire_kept, real.retire_kept);
   fill(g_calls.retire_copy, real.retire_copy);
   fill(g_calls.retire_ref, real.retire_ref);
@@ -409,7 +431,8 @@ static void copy_batch(Host& host, u64 number, std::span<const CopyRef> copies, 
   runs = prepare();
   const usize count = runs.len();
   if (count == 0) return;
-  if (opt && count > 1) {
+  // On a native AMD card the global barrier on the copy queue hangs the device (larp #2593): a list per run there.
+  if (opt && count > 1 && c().copy_global_barrier(host)) {
     std::optional<Small> got = first_list ? std::move(first_list) : copy_list(host);
     first_list.reset();
     if (!got) {

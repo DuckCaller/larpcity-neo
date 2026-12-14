@@ -365,6 +365,8 @@ ho::SendCalls stand_sends() {
   };
   c.opt_copy_batch = [] { return g_opt; };
   c.opt_early_copy_signal = [] { return false; };  // Compare the reference signal order regardless of environment.
+  // The reference's batch (a card that takes the copy queue's global barrier), whatever the environment.
+  c.copy_global_barrier = [](ho::Host&) { return true; };
   c.retire_kept = [](ho::SendKept k) {
     say("retire");
     g_retired.emplace_back([k = std::move(k)]() mutable { ho::SendKept gone = std::move(k); });

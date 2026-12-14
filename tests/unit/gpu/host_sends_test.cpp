@@ -34,6 +34,7 @@ std::vector<std::string> g_said;
 int g_next = 1;
 bool g_cast7 = true;
 bool g_opt = false;
+bool g_barrier_ok = true;
 bool g_no_list = false;
 u64 g_completed = 0;
 std::vector<std::unique_ptr<std::string>> g_lists;
@@ -77,6 +78,7 @@ ho::ListsCalls lists() {
 ho::SendCalls sends() {
   ho::SendCalls c;
   c.opt_copy_batch = [] { return g_opt; };
+  c.copy_global_barrier = [](ho::Host&) { return g_barrier_ok; };
   c.copy_region = [](ID3D12GraphicsCommandList* l, ID3D12Resource* to, u64 at, ID3D12Resource* from, u64 offset,
                      u64 len) {
     say(std::format("copy {} {}@{} <- {}@{} {}", name(l), name(to), at, name(from), offset, len));
@@ -175,6 +177,46 @@ TEST(gpu_host_sends_runs_batched) {
   }
   g_cast7 = true;
   g_opt = false;
+}
+
+// larp #2593: on a native AMD card the batch's global barrier on the copy queue hangs the device; there each run
+// goes out on a list of its own, as with batching off, though batching (and its coalescing) is on.
+TEST(gpu_host_sends_runs_a_list_each_where_the_global_barrier_is_not_allowed) {
+  g_opt = true;
+  g_no_list = false;
+  g_cast7 = true;
+  g_barrier_ok = false;
+  with_stand_ins([](ho::Host& host) {
+    ho::copy_send(host, 3, meeting());
+    const std::vector<std::string> want{"copy L1 R0@0 <- R2@0 64", "copy L1 R1@0 <- R3@16 32", "execute C L1",
+                                       "copy L2 R0@32 <- R3@64 16", "execute C L2"};
+    CK(g_said == want);
+    CK(ho::list_pools().copy_lists.size() == 2);
+  });
+  g_barrier_ok = true;
+  g_opt = false;
+}
+
+// larp #2593's defaults_disable_only_native_amd and LARP_COPY_ENHANCED_BARRIER's words (switch::asked).
+TEST(gpu_host_sends_copy_global_barrier_defaults_and_switch) {
+  // Defaults: off only on a native AMD card.
+  CK(ho::copy_global_barrier_allowed(false, false, std::nullopt));
+  CK(!ho::copy_global_barrier_allowed(true, false, std::nullopt));
+  CK(ho::copy_global_barrier_allowed(true, true, std::nullopt));
+  CK(ho::copy_global_barrier_allowed(false, true, std::nullopt));
+  // An on or off word wins, whatever its case, blanks and one pair of quotes.
+  CK(ho::copy_global_barrier_allowed(true, false, "1"));
+  CK(ho::copy_global_barrier_allowed(true, false, " On "));
+  CK(ho::copy_global_barrier_allowed(true, false, "\"yes\""));
+  CK(!ho::copy_global_barrier_allowed(false, false, "0"));
+  CK(!ho::copy_global_barrier_allowed(true, true, "OFF"));
+  CK(!ho::copy_global_barrier_allowed(false, false, "false "));
+  // Empty, blanks or any other word keep the default.
+  CK(!ho::copy_global_barrier_allowed(true, false, ""));
+  CK(ho::copy_global_barrier_allowed(false, false, "  "));
+  CK(!ho::copy_global_barrier_allowed(true, false, "\"\""));
+  CK(!ho::copy_global_barrier_allowed(true, false, "maybe"));
+  CK(ho::copy_global_barrier_allowed(false, false, "maybe"));
 }
 
 TEST(gpu_host_sends_signal_and_behind) {
@@ -360,7 +402,7 @@ TEST(gpu_host_sends_real_and_hooks) {
   CK(r.pieces_take != nullptr && r.owned_sends != nullptr && r.heap_take != nullptr && r.execute != nullptr &&
      r.signal != nullptr && r.wait != nullptr && r.release_sent != nullptr && r.fail != nullptr &&
      r.graphics_send != nullptr && r.copies_behind_tiles != nullptr && r.heap_take_most != nullptr &&
-     r.started != nullptr && r.release_at != nullptr);
+     r.started != nullptr && r.release_at != nullptr && r.copy_global_barrier != nullptr);
   const ho::RelayCalls saved = ho::relay_calls();
   ho::fill_sends_hooks();
   CK(ho::relay_calls().card_sent != saved.card_sent && ho::relay_calls().behind_copies != saved.behind_copies);
